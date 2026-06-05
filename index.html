@@ -211,6 +211,26 @@
       padding: 4px;
     }
 
+    /* ── 検索ボックス ── */
+    #hist-search-wrap {
+      padding: 0 20px 12px;
+      flex-shrink: 0;
+    }
+    #hist-search {
+      width: 100%;
+      height: 36px;
+      border-radius: 8px;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--font-body);
+      font-size: 14px;
+      padding: 0 12px;
+      outline: none;
+      -webkit-appearance: none;
+    }
+    #hist-search::placeholder { color: var(--muted); }
+
     #hist-list {
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
@@ -228,13 +248,32 @@
     }
     .hist-item:active { background: rgba(255,255,255,0.04); }
 
+    .hist-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
     .hist-meta {
       font-family: var(--font-ui);
       font-size: 10px;
       color: var(--muted);
-      margin-bottom: 6px;
       letter-spacing: 0.05em;
     }
+    .hist-del-btn {
+      background: none;
+      border: 1px solid rgba(255,71,87,0.3);
+      color: var(--accent-clear);
+      font-family: var(--font-ui);
+      font-size: 10px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.1s;
+    }
+    .hist-del-btn:active { background: rgba(255,71,87,0.12); }
+
     .hist-preview {
       font-size: 14px;
       font-weight: 300;
@@ -284,17 +323,21 @@
   <div id="hist-backdrop"></div>
   <div id="hist-sheet">
     <div id="hist-header">
-      <h2>履歴 — 最新5件</h2>
+      <h2>履歴 — 最新100件</h2>
       <button id="hist-close">×</button>
+    </div>
+    <div id="hist-search-wrap">
+      <input id="hist-search" type="search" placeholder="🔍 履歴を検索…">
     </div>
     <div id="hist-list"></div>
   </div>
 </div>
 
 <script>
-  const STORAGE_KEY = 'memo_draft';
-  const HISTORY_KEY = 'memo_history';
-  const MAX_HIST    = 5;
+  const STORAGE_KEY        = 'memo_draft';
+  const HISTORY_KEY        = 'memoHistory';
+  const HISTORY_KEY_BACKUP = 'memoHistoryBackup';
+  const MAX_HIST           = 100;
 
   const editor    = document.getElementById('editor');
   const counter   = document.getElementById('counter');
@@ -302,16 +345,42 @@
   const histPanel = document.getElementById('hist-panel');
   const histList  = document.getElementById('hist-list');
 
-  // ── 履歴 ──
+  // ── 履歴取得（バックアップ復元対応） ──
   function getHistory() {
-    try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); }
-    catch { return []; }
+    try {
+      const raw = localStorage.getItem(HISTORY_KEY);
+      if (raw) return JSON.parse(raw);
+      const backup = localStorage.getItem(HISTORY_KEY_BACKUP);
+      if (backup) {
+        const restored = JSON.parse(backup);
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(restored));
+        return restored;
+      }
+      return [];
+    } catch {
+      try {
+        const backup = localStorage.getItem(HISTORY_KEY_BACKUP);
+        if (backup) return JSON.parse(backup);
+      } catch {}
+      return [];
+    }
   }
+
+  // ── 履歴保存（バックアップ同時更新） ──
   function pushHistory(text) {
     if (!text.trim()) return;
     const hist = getHistory().filter(h => h.text.trim() !== text.trim());
     hist.unshift({ text, ts: Date.now() });
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(hist.slice(0, MAX_HIST)));
+    const next = hist.slice(0, MAX_HIST);
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+    localStorage.setItem(HISTORY_KEY_BACKUP, JSON.stringify(next));
+  }
+
+  // ── 個別削除 ──
+  function deleteHistory(ts) {
+    const hist = getHistory().filter(h => h.ts !== ts);
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(hist));
+    localStorage.setItem(HISTORY_KEY_BACKUP, JSON.stringify(hist));
   }
 
   // ── 起動：常に空白 ──
@@ -320,11 +389,7 @@
   updateCounter();
 
   // ── 自動フォーカス ──
-  // モバイルではユーザー操作なしのfocus()でキーボードが開かないブラウザがある
-  // 最初のタップでフォーカスするよう両方を試みる
-  window.addEventListener('load', () => {
-    editor.focus();
-  });
+  window.addEventListener('load', () => { editor.focus(); });
   document.addEventListener('touchend', () => { editor.focus(); }, { once: true });
 
   // ── 入力→自動保存 ──
@@ -334,8 +399,7 @@
   });
 
   function updateCounter() {
-    const len = editor.value.length;
-    counter.textContent = len + '文字';
+    counter.textContent = editor.value.length + '文字';
   }
 
   // ── 全コピ ──
@@ -346,7 +410,6 @@
       await navigator.clipboard.writeText(text);
       showToast('コピーしました ✓');
     } catch {
-      // フォールバック
       editor.select();
       document.execCommand('copy');
       showToast('コピーしました ✓');
@@ -368,37 +431,118 @@
   document.getElementById('btn-hist').addEventListener('click', openHist);
   document.getElementById('hist-close').addEventListener('click', closeHist);
   document.getElementById('hist-backdrop').addEventListener('click', closeHist);
+  document.getElementById('hist-search').addEventListener('input', (e) => {
+    renderHistList(e.target.value);
+  });
 
   function openHist() {
-    const hist = getHistory();
-    histList.innerHTML = '';
-    if (!hist.length) {
-      histList.innerHTML = '<div class="hist-empty">履歴はまだありません</div>';
-    } else {
-      hist.forEach((h, i) => {
-        const el = document.createElement('div');
-        el.className = 'hist-item';
-        const d = new Date(h.ts);
-        const label = d.toLocaleDateString('ja-JP', { month:'short', day:'numeric' })
-          + ' ' + d.toLocaleTimeString('ja-JP', { hour:'2-digit', minute:'2-digit' });
-        el.innerHTML = `
-          <div class="hist-meta">${label} · ${h.text.length}文字</div>
-          <div class="hist-preview">${escHtml(h.text)}</div>`;
-        el.addEventListener('click', () => {
-          if (editor.value.trim()) pushHistory(editor.value);
-          editor.value = h.text;
-          localStorage.setItem(STORAGE_KEY, h.text);
-          updateCounter();
-          closeHist();
-          editor.focus();
-        });
-        histList.appendChild(el);
-      });
-    }
+    renderHistList('');
     histPanel.classList.add('open');
   }
 
-  function closeHist() { histPanel.classList.remove('open'); }
+  function closeHist() {
+    histPanel.classList.remove('open');
+    const s = document.getElementById('hist-search');
+    if (s) s.value = '';
+  }
+
+  function renderHistList(query) {
+    const hist = getHistory();
+    histList.innerHTML = '';
+
+    const q = query.trim().toLowerCase();
+    const filtered = q ? hist.filter(h => h.text.toLowerCase().includes(q)) : hist;
+
+    // 新しい順
+    filtered.sort((a, b) => b.ts - a.ts);
+
+    if (!filtered.length) {
+      histList.innerHTML = `<div class="hist-empty">${q ? '該当する履歴がありません' : '履歴はまだありません'}</div>`;
+      return;
+    }
+
+    filtered.forEach((h) => {
+      const el = document.createElement('div');
+      el.className = 'hist-item';
+
+      // 日付フォーマット: 2026/06/06 09:15
+      const d = new Date(h.ts);
+      const label =
+        d.getFullYear() + '/' +
+        String(d.getMonth() + 1).padStart(2, '0') + '/' +
+        String(d.getDate()).padStart(2, '0') + ' ' +
+        String(d.getHours()).padStart(2, '0') + ':' +
+        String(d.getMinutes()).padStart(2, '0');
+
+      el.innerHTML = `
+        <div class="hist-meta-row">
+          <div class="hist-meta">${label} · ${h.text.length}文字</div>
+          <button class="hist-del-btn" data-ts="${h.ts}">🗑 削除</button>
+        </div>
+        <div class="hist-preview">${escHtml(h.text)}</div>`;
+
+      // 復元クリック（削除ボタン以外）
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('.hist-del-btn')) return;
+        if (editor.value.trim()) pushHistory(editor.value);
+        editor.value = h.text;
+        localStorage.setItem(STORAGE_KEY, h.text);
+        updateCounter();
+        closeHist();
+        editor.focus();
+      });
+
+      // 個別削除ボタン
+      el.querySelector('.hist-del-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        showDeleteConfirm(h.ts, query);
+      });
+
+      histList.appendChild(el);
+    });
+  }
+
+  // ── 削除確認ダイアログ ──
+  function showDeleteConfirm(ts, currentQuery) {
+    const overlay = document.createElement('div');
+    overlay.style.cssText = `
+      position:fixed;inset:0;z-index:200;
+      display:flex;align-items:center;justify-content:center;
+      background:rgba(0,0,0,0.7);
+      backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);
+    `;
+    overlay.innerHTML = `
+      <div style="
+        background:var(--surface);border:1px solid var(--border);
+        border-radius:14px;padding:24px 20px;max-width:280px;width:90%;
+        font-family:var(--font-body);text-align:center;
+      ">
+        <p style="font-size:15px;color:var(--text);margin-bottom:20px;">この履歴を削除しますか？</p>
+        <div style="display:flex;gap:10px;justify-content:center;">
+          <button id="del-cancel" style="
+            flex:1;height:40px;border-radius:8px;
+            border:1px solid var(--border);
+            background:none;color:var(--muted);
+            font-family:var(--font-ui);font-size:12px;cursor:pointer;
+          ">キャンセル</button>
+          <button id="del-confirm" style="
+            flex:1;height:40px;border-radius:8px;
+            border:1px solid rgba(255,71,87,0.4);
+            background:rgba(255,71,87,0.12);color:var(--accent-clear);
+            font-family:var(--font-ui);font-size:12px;cursor:pointer;
+          ">削除</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+
+    overlay.querySelector('#del-cancel').addEventListener('click', () => overlay.remove());
+    overlay.querySelector('#del-confirm').addEventListener('click', () => {
+      deleteHistory(ts);
+      overlay.remove();
+      renderHistList(currentQuery);
+      showToast('削除しました');
+    });
+  }
 
   function escHtml(s) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
